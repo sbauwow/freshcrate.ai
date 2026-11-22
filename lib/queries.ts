@@ -360,6 +360,29 @@ export function ftsSafeQuery(raw: string): string {
 /** Hard cap on rows returned by any search SQL path. */
 export const SEARCH_RESULT_LIMIT = 400;
 
+/**
+ * True when a sanitized MATCH expression is structurally valid FTS5: at least
+ * one searchable token, no leading/trailing operator, and no two adjacent
+ * operators. Structurally-invalid queries (hostile or accidental) are answered
+ * with zero rows instead of paying an FTS error plus the LIKE fallback
+ * (~8s of event-loop time per unique query in prod on 2026-11-22).
+ */
+export function ftsStructurallyValid(ftsQuery: string): boolean {
+  const tokens = ftsQuery.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const isOp = (token: string) => /^(OR|AND|NOT)$/.test(token);
+  if (isOp(tokens[0]) || isOp(tokens[tokens.length - 1])) return false;
+  for (let i = 1; i < tokens.length; i++) {
+    if (!isOp(tokens[i])) continue;
+    const prev = tokens[i - 1];
+    if (!isOp(prev)) continue; // operator after a term is fine
+    // Only the compound operators "OR NOT" / "AND NOT" may have adjacent ops.
+    if (tokens[i] === "NOT" && (prev === "OR" || prev === "AND")) continue;
+    return false;
+  }
+  return true;
+}
+
 const SEARCH_CACHE_TTL_MS = 60_000;
 const SEARCH_CACHE_MAX = 300;
 
@@ -433,11 +456,13 @@ function attachTagsBatch(db: Database.Database, rows: ProjectWithRelease[]): Pro
 
 function searchProjectsUncached(db: Database.Database, query: string): ProjectWithRelease[] {
   const ftsQuery = ftsSafeQuery(query);
+  if (!ftsStructurallyValid(ftsQuery)) {
+    // Operator-dangling/garbage queries have no search semantics. Answer with
+    // zero rows instead of paying an FTS error plus the LIKE fallback. The
+    // empty result is still cached, so repeat hits are free.
+    return [];
+  }
   try {
-    if (!ftsQuery) {
-      // Nothing usable for FTS — skip straight to the bounded fallback.
-      throw new Error("no usable FTS tokens");
-    }
     // Try FTS5 search on name, short_desc, description, readme_text with BM25 ranking,
     // unioned with a LIKE search on tags (not in the FTS index)
     const rows = db.prepare(`

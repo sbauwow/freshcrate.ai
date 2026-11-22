@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import * as fs from "fs";
 import * as path from "path";
 import { createTestDb, insertTestProject, _resetDb } from "./setup";
-import { searchProjects, ftsSafeQuery, __clearSearchCache, SEARCH_RESULT_LIMIT } from "@/lib/queries";
+import { searchProjects, ftsSafeQuery, ftsStructurallyValid, __clearSearchCache, SEARCH_RESULT_LIMIT } from "@/lib/queries";
 
 let db: Database.Database;
 
@@ -92,6 +92,32 @@ describe("searchProjects hardening", () => {
     }
     const results = searchProjects("bulk-agent");
     expect(results.length).toBe(SEARCH_RESULT_LIMIT);
+  });
+
+  it("returns empty for operator-dangling queries without touching SQL", () => {
+    insertTestProject(db, { name: "something", tags: [] });
+    expect(searchProjects('" OR 1=1 --')).toEqual([]);
+    expect(searchProjects("OR OR OR")).toEqual([]);
+    expect(searchProjects("agent OR")).toEqual([]);
+  });
+});
+
+describe("ftsStructurallyValid", () => {
+  it("rejects operator-only, dangling-operator and adjacent-operator expressions", () => {
+    expect(ftsStructurallyValid("")).toBe(false);
+    expect(ftsStructurallyValid('OR "1 1"')).toBe(false);
+    expect(ftsStructurallyValid("agent OR")).toBe(false);
+    expect(ftsStructurallyValid("OR OR OR")).toBe(false);
+    expect(ftsStructurallyValid('agent OR AND "x"')).toBe(false);
+    expect(ftsStructurallyValid('agent NOT NOT "x"')).toBe(false);
+    expect(ftsStructurallyValid('agent NOT OR "x"')).toBe(false);
+  });
+
+  it("accepts ordinary and operator-containing valid expressions", () => {
+    expect(ftsStructurallyValid('"agent" OR "1 1"')).toBe(true);
+    expect(ftsStructurallyValid("agent")).toBe(true);
+    expect(ftsStructurallyValid('agent OR NOT "x"')).toBe(true);
+    expect(ftsStructurallyValid('agent AND NOT "x"')).toBe(true);
   });
 });
 
