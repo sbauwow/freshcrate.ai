@@ -1,4 +1,5 @@
 import { getDb } from "./db";
+import type Database from "better-sqlite3";
 import { authorCleanSql, cleanAuthor } from "./author-slug";
 import { classifyLicense } from "./license";
 import { buildCanonicalKey } from "./provenance";
@@ -326,10 +327,117 @@ export function getProjectsByTag(tag: string): ProjectWithRelease[] {
  * @param query - The search query string
  * @returns Array of matching projects with release info and tags, ranked by relevance
  */
+/**
+ * Sanitize a raw user query into an FTS5-safe MATCH expression.
+ *
+ * Prod incident 2026-11-22: raw user input went straight into MATCH, so any
+ * query containing a double quote (or other FTS5 syntax) threw and every such
+ * /search fell into the LIKE fallback, which scanned the full readme corpus
+ * for ~8s of synchronous event-loop time per request until the site wedged.
+ *
+ * - pure bareword tokens pass through unchanged (case included);
+ * - tokens containing punctuation are split into their word runs and wrapped
+ *   in ONE quoted phrase, so "bulk-agent" stays a compound match and quotes,
+ *   parens and operators can never alter FTS5 syntax;
+ * - exact-uppercase OR/AND/NOT are preserved as FTS5 operators (valid syntax,
+ *   cannot throw); garbage-only input returns "" so callers skip FTS.
+ */
+export function ftsSafeQuery(raw: string): string {
+  return raw
+    .split(/\s+/)
+    .flatMap((token) => {
+      if (/^(OR|AND|NOT)$/.test(token)) return [token];
+      const words = token.match(/[\p{L}\p{N}_]+/gu);
+      if (!words) return [];
+      if (words.length === 1 && words[0] === token) return [words[0]];
+      return [`"${words.join(" ")}"`];
+    })
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+}
+
+/** Hard cap on rows returned by any search SQL path. */
+export const SEARCH_RESULT_LIMIT = 400;
+
+const SEARCH_CACHE_TTL_MS = 60_000;
+const SEARCH_CACHE_MAX = 300;
+
+interface SearchCacheEntry {
+  db: Database.Database;
+  at: number;
+  rows: ProjectWithRelease[];
+}
+
+const searchCache = new Map<string, SearchCacheEntry>();
+
+function searchCacheKey(query: string): string {
+  return query.trim().toLowerCase();
+}
+
+function searchCacheGet(db: Database.Database, query: string): ProjectWithRelease[] | null {
+  const key = searchCacheKey(query);
+  const entry = searchCache.get(key);
+  if (!entry) return null;
+  if (entry.db !== db || Date.now() - entry.at > SEARCH_CACHE_TTL_MS) {
+    searchCache.delete(key);
+    return null;
+  }
+  // refresh LRU position
+  searchCache.delete(key);
+  searchCache.set(key, entry);
+  return entry.rows;
+}
+
+function searchCachePut(db: Database.Database, query: string, rows: ProjectWithRelease[]): void {
+  const key = searchCacheKey(query);
+  searchCache.delete(key);
+  while (searchCache.size >= SEARCH_CACHE_MAX) {
+    const oldest = searchCache.keys().next().value;
+    if (oldest === undefined) break;
+    searchCache.delete(oldest);
+  }
+  searchCache.set(key, { db, at: Date.now(), rows });
+}
+
+/** Clear the search result cache (tests, DB swaps). */
+export function __clearSearchCache(): void {
+  searchCache.clear();
+}
+
 export function searchProjects(query: string): ProjectWithRelease[] {
   const db = getDb();
+  const cached = searchCacheGet(db, query);
+  if (cached) return cached;
+  const rows = searchProjectsUncached(db, query);
+  searchCachePut(db, query, rows);
+  return rows;
+}
 
+/** Attach tags for many project ids in one query (search used to do N+1). */
+function attachTagsBatch(db: Database.Database, rows: ProjectWithRelease[]): ProjectWithRelease[] {
+  if (rows.length === 0) return rows;
+  const ids = rows.map((row) => row.id);
+  const placeholders = ids.map(() => "?").join(",");
+  const tagRows = db
+    .prepare(`SELECT project_id, tag FROM tags WHERE project_id IN (${placeholders})`)
+    .all(...ids) as { project_id: number; tag: string }[];
+  const tagsByProject = new Map<number, string[]>();
+  for (const tagRow of tagRows) {
+    const list = tagsByProject.get(tagRow.project_id);
+    if (list) list.push(tagRow.tag);
+    else tagsByProject.set(tagRow.project_id, [tagRow.tag]);
+  }
+  return rows.map((row) => ({ ...row, tags: tagsByProject.get(row.id) ?? [] }));
+}
+
+function searchProjectsUncached(db: Database.Database, query: string): ProjectWithRelease[] {
+  const ftsQuery = ftsSafeQuery(query);
   try {
+    if (!ftsQuery) {
+      // Nothing usable for FTS — skip straight to the bounded fallback.
+      throw new Error("no usable FTS tokens");
+    }
     // Try FTS5 search on name, short_desc, description, readme_text with BM25 ranking,
     // unioned with a LIKE search on tags (not in the FTS index)
     const rows = db.prepare(`
@@ -353,12 +461,15 @@ export function searchProjects(query: string): ProjectWithRelease[] {
         THEN (SELECT bm25(projects_fts) FROM projects_fts WHERE projects_fts MATCH ? AND rowid = p.id)
         ELSE 0 END
       )
-    `).all(query, `%${query}%`, `%${query}%`, query, query) as ProjectWithRelease[];
+      LIMIT ${SEARCH_RESULT_LIMIT}
+    `).all(ftsQuery, `%${query}%`, `%${query}%`, ftsQuery, ftsQuery) as ProjectWithRelease[];
 
-    const projects = rows.map((row) => ({ ...row, tags: getProjectTags(row.id) }));
+    const projects = attachTagsBatch(db, rows);
     return isRankingV2Enabled() ? rankProjectsV2(projects, query) : projects;
   } catch {
-    // Fallback to LIKE-based search if FTS5 table doesn't exist
+    // Fallback to LIKE-based search if FTS5 fails. Deliberately does NOT scan
+    // readme_text and is hard-capped: this path is what hostile syntax used to
+    // hit and it must stay O(tags + names), never O(readme corpus).
     const like = `%${query}%`;
     const rows = db.prepare(`
       SELECT DISTINCT p.*, r.version as latest_version, r.changes as latest_changes,
@@ -368,11 +479,12 @@ export function searchProjects(query: string): ProjectWithRelease[] {
       JOIN releases r ON r.project_id = p.id
       LEFT JOIN tags t ON t.project_id = p.id
       WHERE r.id = (SELECT r2.id FROM releases r2 WHERE r2.project_id = p.id ORDER BY r2.created_at DESC LIMIT 1)
-        AND (p.name LIKE ? OR p.short_desc LIKE ? OR p.description LIKE ? OR p.readme_text LIKE ? OR t.tag LIKE ? OR p.author LIKE ?)
+        AND (p.name LIKE ? OR p.short_desc LIKE ? OR p.description LIKE ? OR t.tag LIKE ? OR p.author LIKE ?)
       ORDER BY r.created_at DESC
-    `).all(like, like, like, like, like, like) as ProjectWithRelease[];
+      LIMIT ${SEARCH_RESULT_LIMIT}
+    `).all(like, like, like, like, like) as ProjectWithRelease[];
 
-    const projects = rows.map((row) => ({ ...row, tags: getProjectTags(row.id) }));
+    const projects = attachTagsBatch(db, rows);
     return isRankingV2Enabled() ? rankProjectsV2(projects, query) : projects;
   }
 }

@@ -12,6 +12,13 @@ export function getDb(): Database.Database {
     db = new Database(DB_PATH);
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");
+    db.pragma("busy_timeout = 5000");
+    // WAL + NORMAL: no fsync stall per commit, still crash-safe (worst case is
+    // losing the last commits, never corrupting the DB).
+    db.pragma("synchronous = NORMAL");
+    // Truncate the WAL back down (to 64MB) whenever a checkpoint completes,
+    // so a constant-read workload cannot let it grow without bound.
+    db.pragma("journal_size_limit = 67108864");
     initDb(db);
   }
   return db;
