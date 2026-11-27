@@ -383,8 +383,13 @@ export function ftsStructurallyValid(ftsQuery: string): boolean {
   return true;
 }
 
-const SEARCH_CACHE_TTL_MS = 60_000;
-const SEARCH_CACHE_MAX = 300;
+export const SEARCH_CACHE_TTL_MS = 60_000;
+export const SEARCH_CACHE_MAX = 300;
+// Result sets larger than this bypass the cache entirely: a 400-row entry
+// held across 300 LRU slots is the shape that filled the prod heap (each bot
+// query is unique, so entries expired but were never re-accessed, and the
+// stale ones lingered until LRU overflow — ~GBs of retained rows).
+export const SEARCH_CACHE_CACHEABLE_ROWS = 100;
 
 interface SearchCacheEntry {
   db: Database.Database;
@@ -414,13 +419,25 @@ function searchCacheGet(db: Database.Database, query: string): ProjectWithReleas
 
 function searchCachePut(db: Database.Database, query: string, rows: ProjectWithRelease[]): void {
   const key = searchCacheKey(query);
+  // Sweep expired entries on every put. Bots query each term once, so stale
+  // entries would otherwise sit in the Map until LRU overflow while holding
+  // their full result rows (prod OOM 2026-11-26).
+  const now = Date.now();
+  for (const [k, entry] of searchCache) {
+    if (entry.db !== db || now - entry.at > SEARCH_CACHE_TTL_MS) searchCache.delete(k);
+  }
   searchCache.delete(key);
   while (searchCache.size >= SEARCH_CACHE_MAX) {
     const oldest = searchCache.keys().next().value;
     if (oldest === undefined) break;
     searchCache.delete(oldest);
   }
-  searchCache.set(key, { db, at: Date.now(), rows });
+  searchCache.set(key, { db, at: now, rows });
+}
+
+/** Cache entry count (tests + memory monitoring). */
+export function __searchCacheSize(): number {
+  return searchCache.size;
 }
 
 /** Clear the search result cache (tests, DB swaps). */
@@ -433,6 +450,10 @@ export function searchProjects(query: string): ProjectWithRelease[] {
   const cached = searchCacheGet(db, query);
   if (cached) return cached;
   const rows = searchProjectsUncached(db, query);
+  // Big result sets are exactly the entries that made the cache dangerous
+  // (see SEARCH_CACHE_CACHEABLE_ROWS). Re-run them uncached per hit instead
+  // of retaining hundreds of rows per LRU slot.
+  if (rows.length > SEARCH_CACHE_CACHEABLE_ROWS) return rows;
   searchCachePut(db, query, rows);
   return rows;
 }
